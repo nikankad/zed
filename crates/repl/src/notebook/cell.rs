@@ -188,7 +188,7 @@ impl Cell {
                 id,
                 metadata,
                 source,
-                ..
+                attachments,
             } => {
                 let source = source.concat();
 
@@ -197,6 +197,7 @@ impl Cell {
                         id.clone(),
                         metadata.clone(),
                         source,
+                        attachments.clone(),
                         languages.clone(),
                         window,
                         cx,
@@ -420,6 +421,7 @@ fn new_cell_buffer(
 pub struct MarkdownCell {
     id: CellId,
     metadata: CellMetadata,
+    attachments: Option<serde_json::Value>,
     image_cache: Entity<RetainAllImageCache>,
     source: String,
     editor: Entity<Editor>,
@@ -438,6 +440,7 @@ impl MarkdownCell {
         id: CellId,
         metadata: CellMetadata,
         source: String,
+        attachments: Option<serde_json::Value>,
         languages: Arc<LanguageRegistry>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -493,6 +496,7 @@ impl MarkdownCell {
         Self {
             id,
             metadata,
+            attachments,
             image_cache: RetainAllImageCache::new(cx),
             source,
             editor,
@@ -530,7 +534,7 @@ impl MarkdownCell {
             id: self.id.clone(),
             metadata: self.metadata.clone(),
             source: source_lines,
-            attachments: None,
+            attachments: self.attachments.clone(),
         }
     }
 
@@ -1445,6 +1449,7 @@ mod tests {
                     uuid::Uuid::new_v4().into(),
                     metadata,
                     cell_source.to_string(),
+                    None,
                     languages,
                     window,
                     cx,
@@ -1504,6 +1509,7 @@ mod tests {
                     uuid::Uuid::new_v4().into(),
                     metadata,
                     "Some *emphasized* text".to_string(),
+                    None,
                     languages,
                     window,
                     cx,

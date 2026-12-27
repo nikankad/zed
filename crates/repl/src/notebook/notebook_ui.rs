@@ -14,10 +14,10 @@ use futures::FutureExt;
 use futures::future::Shared;
 use gpui::{
     AnyElement, App, Entity, EventEmitter, FocusHandle, Focusable, KeyContext, ListScrollEvent,
-    ListState, Point, Task, TaskExt, actions, list, prelude::*,
+    ListState, Point, Subscription, Task, TaskExt, actions, list, prelude::*,
 };
 use jupyter_protocol::JupyterKernelspec;
-use language::{Language, LanguageRegistry};
+use language::{Buffer, Language, LanguageRegistry};
 use log;
 use project::{File, Project, ProjectEntryId, ProjectPath};
 use settings::Settings as _;
@@ -107,6 +107,7 @@ pub struct NotebookEditor {
     kernel_specification: Option<KernelSpecification>,
     execution_requests: HashMap<String, CellId>,
     kernel_picker_handle: PopoverMenuHandle<Picker<KernelPickerDelegate>>,
+    _notebook_item_subscription: Subscription,
 }
 
 enum SaveDestination {
@@ -225,17 +226,22 @@ impl NotebookEditor {
             kernel_specification: None,
             execution_requests: HashMap::default(),
             kernel_picker_handle: PopoverMenuHandle::default(),
+            _notebook_item_subscription: Self::subscribe_to_notebook_item(&notebook_item, cx),
         };
         editor.launch_kernel(window, cx);
         editor.refresh_language(cx);
         editor.refresh_kernelspecs(cx);
 
-        cx.subscribe(&notebook_item, |this, _item, _event, cx| {
+        editor
+    }
+
+    fn subscribe_to_notebook_item(
+        notebook_item: &Entity<NotebookItem>,
+        cx: &mut Context<Self>,
+    ) -> Subscription {
+        cx.subscribe(notebook_item, |this, _item, _event, cx| {
             this.refresh_language(cx);
         })
-        .detach();
-
-        editor
     }
 
     fn worktree_id(&self, cx: &App) -> project::WorktreeId {
@@ -303,45 +309,16 @@ impl NotebookEditor {
         }
     }
 
-    pub fn mark_as_saved(&mut self, cx: &mut Context<Self>) {
-        self.original_cell_order = self.cell_order.clone();
-
-        for cell in self.cell_map.values() {
-            match cell {
-                Cell::Code(code_cell) => {
-                    code_cell.update(cx, |code_cell, cx| {
-                        let editor = code_cell.editor();
-                        editor.update(cx, |editor, cx| {
-                            editor.buffer().update(cx, |buffer, cx| {
-                                if let Some(buf) = buffer.as_singleton() {
-                                    buf.update(cx, |b, cx| {
-                                        let version = b.version();
-                                        b.did_save(version, None, cx);
-                                    });
-                                }
-                            });
-                        });
-                    });
-                }
-                Cell::Markdown(markdown_cell) => {
-                    markdown_cell.update(cx, |markdown_cell, cx| {
-                        let editor = markdown_cell.editor();
-                        editor.update(cx, |editor, cx| {
-                            editor.buffer().update(cx, |buffer, cx| {
-                                if let Some(buf) = buffer.as_singleton() {
-                                    buf.update(cx, |b, cx| {
-                                        let version = b.version();
-                                        b.did_save(version, None, cx);
-                                    });
-                                }
-                            });
-                        });
-                    });
-                }
-                Cell::Raw(_) => {}
-            }
-        }
-        cx.notify();
+    fn cell_buffers(&self, cx: &App) -> Vec<Entity<Buffer>> {
+        self.cell_map
+            .values()
+            .filter_map(|cell| match cell {
+                Cell::Code(cell) => Some(cell.read(cx).editor()),
+                Cell::Markdown(cell) => Some(cell.read(cx).editor()),
+                Cell::Raw(_) => None,
+            })
+            .filter_map(|editor| editor.read(cx).buffer().read(cx).as_singleton())
+            .collect()
     }
 
     fn save_impl(
@@ -353,7 +330,17 @@ impl NotebookEditor {
         let notebook = self.to_notebook(cx);
         let project_path = self.notebook_item.read(cx).project_path.clone();
 
-        self.mark_as_saved(cx);
+        // Cells can change while the file is being written, so only what is being
+        // written now may be marked as saved afterwards.
+        let saved_cell_order = self.cell_order.clone();
+        let saved_buffer_versions = self
+            .cell_buffers(cx)
+            .into_iter()
+            .map(|buffer| {
+                let version = buffer.read(cx).version();
+                (buffer, version)
+            })
+            .collect::<Vec<_>>();
 
         cx.spawn(async move |this, cx| {
             let json =
@@ -363,11 +350,12 @@ impl NotebookEditor {
                 .await?;
             buffer.update(cx, |buffer, cx| buffer.set_text(json, cx));
 
-            match destination {
+            let new_location = match destination {
                 SaveDestination::CurrentPath => {
                     project
                         .update(cx, |project, cx| project.save_buffer(buffer, cx))
-                        .await
+                        .await?;
+                    None
                 }
                 SaveDestination::NewPath(new_path) => {
                     project
@@ -376,26 +364,58 @@ impl NotebookEditor {
                         })
                         .await?;
 
-                    // The buffer now lives at the new path, so the notebook has
-                    // to follow it or the next save writes to the old file.
                     let entry_id = project.read_with(cx, |project, cx| {
                         project.entry_for_path(&new_path, cx).map(|entry| entry.id)
                     });
                     let file = buffer.read_with(cx, |buffer, _| buffer.file().cloned());
-                    this.update(cx, |this, cx| {
-                        this.notebook_item.update(cx, |notebook_item, _| {
-                            notebook_item.project_path = new_path;
-                            if let Some(file) = file {
-                                notebook_item.file = file;
-                            }
-                            if let Some(entry_id) = entry_id {
-                                notebook_item.id = entry_id;
-                            }
-                        })
-                    })
+                    Some((new_path, entry_id, file))
                 }
-            }
+            };
+
+            let Some(this) = this.upgrade() else {
+                return Ok(());
+            };
+            this.update(cx, |this, cx| {
+                this.original_cell_order = saved_cell_order;
+                for (buffer, version) in saved_buffer_versions {
+                    buffer.update(cx, |buffer, cx| buffer.did_save(version, None, cx));
+                }
+
+                if let Some((new_path, entry_id, file)) = new_location {
+                    this.move_to_saved_copy(notebook, new_path, entry_id, file, cx);
+                }
+                cx.notify();
+            });
+            Ok(())
         })
+    }
+
+    fn move_to_saved_copy(
+        &mut self,
+        mut notebook: nbformat::v4::Notebook,
+        project_path: ProjectPath,
+        entry_id: Option<ProjectEntryId>,
+        file: Option<Arc<dyn language::File>>,
+        cx: &mut Context<Self>,
+    ) {
+        // Editors split from this one share its item but have their own cells, so
+        // they have to stay at the old path. Otherwise saving them would
+        // overwrite the new file with their cells.
+        let current_item = self.notebook_item.read(cx);
+        notebook.metadata = current_item.notebook.metadata.clone();
+        let new_item = NotebookItem {
+            project_path,
+            file: file.unwrap_or_else(|| current_item.file.clone()),
+            languages: current_item.languages.clone(),
+            notebook,
+            id: entry_id.unwrap_or(current_item.id),
+        };
+        self.notebook_item = cx.new(|_| new_item);
+        self._notebook_item_subscription =
+            Self::subscribe_to_notebook_item(&self.notebook_item, cx);
+
+        self.refresh_kernelspecs(cx);
+        cx.emit(());
     }
 
     fn launch_kernel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -867,6 +887,7 @@ impl NotebookEditor {
                 new_cell_id.clone(),
                 metadata,
                 String::new(),
+                None,
                 languages,
                 window,
                 cx,
@@ -1836,6 +1857,11 @@ impl EventEmitter<()> for NotebookEditor {}
 impl Item for NotebookEditor {
     type Event = ();
 
+    fn to_item_events(_event: &Self::Event, f: &mut dyn FnMut(ItemEvent)) {
+        f(ItemEvent::UpdateTab);
+        f(ItemEvent::UpdateBreadcrumbs);
+    }
+
     fn can_split(&self) -> bool {
         true
     }
@@ -1911,6 +1937,10 @@ impl Item for NotebookEditor {
     }
 
     fn can_save(&self, _cx: &App) -> bool {
+        true
+    }
+
+    fn can_save_as(&self, _cx: &App) -> bool {
         true
     }
 
@@ -3233,5 +3263,304 @@ mod tests {
         assert!(editor.upgrade().is_none());
         test.assert_killed_kernels(&["kernel-1", "kernel-2"], server_cx)
             .await;
+    }
+
+    async fn save_active_item_as(
+        workspace: &Entity<Workspace>,
+        path: &'static str,
+        cx: &mut VisualTestContext,
+    ) -> Result<()> {
+        let save = workspace.update_in(cx, |workspace, window, cx| {
+            workspace.save_active_item(SaveIntent::SaveAs, window, cx)
+        });
+        cx.run_until_parked();
+        assert!(
+            cx.did_prompt_for_new_path(),
+            "Save As should ask where to save the notebook"
+        );
+        cx.simulate_new_path_selection(move |_| Some(PathBuf::from(path)));
+        save.await
+    }
+
+    /// Opens `/project/original.ipynb` in a workspace, along with everything else in
+    /// `project_tree`.
+    async fn open_original_notebook(
+        project_tree: serde_json::Value,
+        cx: &mut TestAppContext,
+    ) -> (
+        Arc<FakeFs>,
+        Entity<Workspace>,
+        Entity<NotebookEditor>,
+        &mut VisualTestContext,
+    ) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/project"), project_tree).await;
+        let project = Project::test(fs.clone(), [path!("/project").as_ref()], cx).await;
+        cx.update(|cx| ReplStore::init(fs.clone(), cx));
+
+        let project_path = project.read_with(cx, |project, cx| ProjectPath {
+            worktree_id: project.worktrees(cx).next().unwrap().read(cx).id(),
+            path: rel_path("original.ipynb").into(),
+        });
+        cx.update(|cx| {
+            ReplStore::global(cx).update(cx, |store, cx| {
+                store.set_active_kernelspec(
+                    project_path.worktree_id,
+                    missing_interpreter_spec(),
+                    cx,
+                );
+            })
+        });
+        let notebook_item = cx
+            .update(|cx| {
+                NotebookItem::try_open(&project, &project_path, cx)
+                    .expect("ipynb files should be openable as notebooks")
+            })
+            .await
+            .expect("notebook should parse");
+
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        cx.executor().allow_parking();
+        let editor = add_notebook_to_workspace(&workspace, &project, notebook_item, cx);
+        // See `test_save_as_through_workspace_moves_notebook`.
+        kernel_launch_error(&editor, cx).await;
+        (fs, workspace, editor, cx)
+    }
+
+    async fn load_notebook(fs: &FakeFs, path: &str) -> serde_json::Value {
+        let content = fs
+            .load(Path::new(path))
+            .await
+            .expect("notebook should exist");
+        serde_json::from_str(&content).expect("notebook should be valid JSON")
+    }
+
+    #[gpui::test]
+    async fn test_failed_save_as_keeps_notebook_dirty(cx: &mut TestAppContext) {
+        // A directory at the new path makes writing the notebook fail.
+        let (fs, workspace, editor, cx) = open_original_notebook(
+            json!({
+                "original.ipynb": NOTEBOOK_WITH_ONE_CODE_CELL,
+                "blocked.ipynb": {},
+            }),
+            cx,
+        )
+        .await;
+
+        editor.update_in(cx, |editor, window, cx| editor.delete_cell(window, cx));
+        save_active_item_as(&workspace, path!("/project/blocked.ipynb"), cx)
+            .await
+            .expect_err("saving over a directory should fail");
+        editor.read_with(cx, |editor, cx| {
+            assert!(editor.is_dirty(cx));
+            assert_eq!(editor.tab_content_text(0, cx), "original.ipynb");
+        });
+
+        let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
+        let close = pane.update_in(cx, |pane, window, cx| {
+            pane.close_item_by_id(editor.entity_id(), SaveIntent::Close, window, cx)
+        });
+        cx.run_until_parked();
+        assert!(
+            cx.has_pending_prompt(),
+            "closing the tab should ask about the unsaved notebook"
+        );
+        cx.simulate_prompt_answer("Cancel");
+        close.await.expect("closing should be cancelled");
+        pane.read_with(cx, |pane, _| assert_eq!(pane.items_len(), 1));
+        assert_eq!(
+            fs.load(Path::new(path!("/project/original.ipynb")))
+                .await
+                .expect("the original notebook should still exist"),
+            NOTEBOOK_WITH_ONE_CODE_CELL,
+        );
+    }
+
+    #[gpui::test]
+    async fn test_edits_made_while_saving_as_stay_dirty(cx: &mut TestAppContext) {
+        let (fs, _workspace, editor, cx) =
+            open_original_notebook(json!({ "original.ipynb": NOTEBOOK_WITH_ONE_CODE_CELL }), cx)
+                .await;
+
+        let save = editor.update_in(cx, |editor, window, cx| {
+            let project = editor.project.clone();
+            let new_path = ProjectPath {
+                worktree_id: editor.worktree_id(cx),
+                path: rel_path("copy.ipynb").into(),
+            };
+            editor.save_as(project, new_path, window, cx)
+        });
+        set_first_cell_text(&editor, "print('edited while saving')", cx);
+        save.await.expect("saving the notebook should succeed");
+
+        editor.read_with(cx, |editor, cx| {
+            assert!(editor.is_dirty(cx));
+            assert_eq!(editor.tab_content_text(0, cx), "copy.ipynb");
+        });
+        let copy = load_notebook(&fs, path!("/project/copy.ipynb")).await;
+        assert_eq!(copy["cells"][0]["source"], json!(["print('hello')\n"]));
+    }
+
+    fn set_first_cell_text(
+        editor: &Entity<NotebookEditor>,
+        text: &str,
+        cx: &mut VisualTestContext,
+    ) {
+        let cell_editor = editor.read_with(cx, |editor, cx| {
+            let cell_id = editor.cell_order.first().expect("notebook has a cell");
+            let Some(Cell::Code(cell)) = editor.cell_map.get(cell_id) else {
+                panic!("expected a code cell");
+            };
+            cell.read(cx).editor().clone()
+        });
+        cell_editor.update_in(cx, |cell_editor, window, cx| {
+            cell_editor.set_text(text, window, cx);
+        });
+    }
+
+    #[gpui::test]
+    async fn test_save_as_leaves_split_notebook_at_its_path(cx: &mut TestAppContext) {
+        let (fs, workspace, left_editor, cx) =
+            open_original_notebook(json!({ "original.ipynb": NOTEBOOK_WITH_ONE_CODE_CELL }), cx)
+                .await;
+
+        let left_pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
+        let right_pane = workspace
+            .update_in(cx, |workspace, window, cx| {
+                workspace.split_and_clone(left_pane.clone(), SplitDirection::Right, window, cx)
+            })
+            .await
+            .expect("notebook should split");
+        let right_editor = right_pane.read_with(cx, |pane, _| {
+            pane.active_item()
+                .and_then(|item| item.downcast::<NotebookEditor>())
+                .expect("the new pane should show the notebook")
+        });
+        kernel_launch_error(&right_editor, cx).await;
+
+        right_editor.update_in(cx, |editor, window, cx| editor.delete_cell(window, cx));
+        save_active_item_as(&workspace, path!("/project/copy.ipynb"), cx)
+            .await
+            .expect("saving the copy should succeed");
+        right_editor.read_with(cx, |editor, cx| {
+            assert_eq!(editor.tab_content_text(0, cx), "copy.ipynb");
+        });
+        left_editor.read_with(cx, |editor, cx| {
+            assert_eq!(editor.tab_content_text(0, cx), "original.ipynb");
+        });
+
+        set_first_cell_text(&left_editor, "print('left')", cx);
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.activate_item(&left_editor, true, true, window, cx);
+        });
+        cx.run_until_parked();
+        workspace.read_with(cx, |workspace, _| {
+            assert_eq!(workspace.active_pane(), &left_pane);
+        });
+        workspace
+            .update_in(cx, |workspace, window, cx| {
+                workspace.save_active_item(SaveIntent::Save, window, cx)
+            })
+            .await
+            .expect("saving the original should succeed");
+
+        let copy = load_notebook(&fs, path!("/project/copy.ipynb")).await;
+        assert_eq!(copy["cells"], json!([]));
+        let original = load_notebook(&fs, path!("/project/original.ipynb")).await;
+        assert_eq!(original["cells"][0]["source"], json!(["print('left')\n"]));
+    }
+
+    #[gpui::test]
+    async fn test_save_as_keeps_markdown_attachments(cx: &mut TestAppContext) {
+        let attachments = json!({ "image.png": { "image/png": "aGVsbG8=" } });
+        let notebook = json!({
+            "metadata": {},
+            "nbformat": 4,
+            "nbformat_minor": 5,
+            "cells": [{
+                "cell_type": "markdown",
+                "id": "cell-one",
+                "metadata": {},
+                "source": ["![image](attachment:image.png)"],
+                "attachments": attachments,
+            }]
+        });
+        let (fs, workspace, _editor, cx) =
+            open_original_notebook(json!({ "original.ipynb": notebook.to_string() }), cx).await;
+
+        save_active_item_as(&workspace, path!("/project/copy.ipynb"), cx)
+            .await
+            .expect("saving the notebook should succeed");
+
+        let copy = load_notebook(&fs, path!("/project/copy.ipynb")).await;
+        assert_eq!(copy["cells"][0]["attachments"], attachments);
+    }
+
+    #[gpui::test]
+    async fn test_save_as_through_workspace_moves_notebook(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/project"), json!({})).await;
+        fs.insert_tree(
+            path!("/notebooks"),
+            json!({ "dragged.ipynb": NOTEBOOK_WITH_ONE_CODE_CELL }),
+        )
+        .await;
+
+        let project = Project::test(fs.clone(), [path!("/project").as_ref()], cx).await;
+        cx.update(|cx| ReplStore::init(fs.clone(), cx));
+        let project_worktree_id = project.read_with(cx, |project, cx| {
+            project.worktrees(cx).next().unwrap().read(cx).id()
+        });
+        let (dragged_worktree_id, notebook_item) = open_dragged_in_notebook(
+            &project,
+            Path::new(path!("/notebooks/dragged.ipynb")),
+            missing_interpreter_spec(),
+            cx,
+        )
+        .await;
+
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        cx.executor().allow_parking();
+        let editor = add_notebook_to_workspace(&workspace, &project, notebook_item, cx);
+        // The status icon of a starting kernel is animated, which would keep
+        // `run_until_parked` from ever returning.
+        kernel_launch_error(&editor, cx).await;
+
+        save_active_item_as(&workspace, path!("/project/saved.ipynb"), cx)
+            .await
+            .expect("saving the notebook should succeed");
+        cx.run_until_parked();
+
+        editor.read_with(cx, |editor, cx| {
+            assert_eq!(editor.tab_content_text(0, cx), "saved.ipynb");
+            assert_eq!(
+                editor.notebook_item.read(cx).kernel_working_directory(cx),
+                Some(PathBuf::from(path!("/project")))
+            );
+            assert_eq!(
+                editor.worktree_id(cx),
+                project_worktree_id,
+                "the kernel picker should use the worktree the notebook was saved to"
+            );
+        });
+        project.read_with(cx, |project, cx| {
+            assert!(
+                project.worktree_for_id(dragged_worktree_id, cx).is_none(),
+                "the notebook's previous worktree should be released"
+            );
+        });
+        assert!(fs.is_file(Path::new(path!("/project/saved.ipynb"))).await);
+        assert_eq!(
+            fs.load(Path::new(path!("/notebooks/dragged.ipynb")))
+                .await
+                .expect("the original notebook should still exist"),
+            NOTEBOOK_WITH_ONE_CODE_CELL,
+        );
     }
 }
