@@ -1,10 +1,11 @@
 use anyhow::{Context as _, Result};
 use futures::{
-    AsyncBufReadExt as _, StreamExt as _,
+    AsyncBufReadExt as _, FutureExt as _, StreamExt as _,
     channel::mpsc::{self},
+    future::{self, Either},
     io::BufReader,
 };
-use gpui::{App, Entity, EntityId, Task, Window};
+use gpui::{App, Entity, EntityId, FutureExt as _, Task, Window};
 use jupyter_protocol::{
     ExecutionState, JupyterKernelspec, JupyterMessage, KernelInfoReply,
     connection_info::{ConnectionInfo, Transport},
@@ -13,16 +14,23 @@ use jupyter_zmq_client::dirs;
 use project::Fs;
 use smol::net::TcpListener;
 use std::{
+    cell::RefCell,
+    collections::VecDeque,
     env,
     fmt::Debug,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::PathBuf,
+    rc::Rc,
     sync::Arc,
+    time::Duration,
 };
 
 use uuid::Uuid;
 
 use super::{KernelSession, PythonEnvKernelSpecification, RunningKernel, start_kernel_tasks};
+
+const STARTUP_ERROR_LINE_LIMIT: usize = 20;
+const OUTPUT_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone)]
 pub struct LocalKernelSpecification {
@@ -193,71 +201,114 @@ impl NativeRunningKernel {
                 std::process::Stdio::piped(),
             )?;
 
-            let session_id = Uuid::new_v4().to_string();
-
-            let iopub_socket = jupyter_zmq_client::create_client_iopub_connection(
-                &connection_info,
-                "",
-                &session_id,
-            )
-            .await?;
-            let control_socket =
-                jupyter_zmq_client::create_client_control_connection(&connection_info, &session_id)
-                    .await?;
-
-            let peer_identity = jupyter_zmq_client::peer_identity_for_session(&session_id)?;
-            let shell_socket = jupyter_zmq_client::create_client_shell_connection_with_identity(
-                &connection_info,
-                &session_id,
-                peer_identity.clone(),
-            )
-            .await?;
-            let stdin_socket = jupyter_zmq_client::create_client_stdin_connection_with_identity(
-                &connection_info,
-                &session_id,
-                peer_identity,
-            )
-            .await?;
-
-            let (request_tx, stdin_tx) = start_kernel_tasks(
-                session.clone(),
-                iopub_socket,
-                shell_socket,
-                control_socket,
-                stdin_socket,
-                cx,
-            );
-
             let stderr = process.stderr.take();
             let stdout = process.stdout.take();
+            let recent_stderr = Rc::new(RefCell::new(VecDeque::new()));
 
-            cx.spawn(async move |_cx| {
-                use futures::future::Either;
-
-                let stderr_lines = match stderr {
-                    Some(s) => Either::Left(
-                        BufReader::new(s)
-                            .lines()
-                            .map(|line| (log::Level::Error, line)),
-                    ),
-                    None => Either::Right(futures::stream::empty()),
-                };
-                let stdout_lines = match stdout {
-                    Some(s) => Either::Left(
-                        BufReader::new(s)
-                            .lines()
-                            .map(|line| (log::Level::Info, line)),
-                    ),
-                    None => Either::Right(futures::stream::empty()),
-                };
-                let mut lines = futures::stream::select(stderr_lines, stdout_lines);
-                while let Some((level, Ok(line))) = lines.next().await {
-                    log::log!(level, "kernel: {}", line);
+            let output_task = cx.spawn({
+                let recent_stderr = recent_stderr.clone();
+                async move |_cx| {
+                    let stderr_lines = match stderr {
+                        Some(s) => Either::Left(
+                            BufReader::new(s)
+                                .lines()
+                                .map(|line| (log::Level::Error, line)),
+                        ),
+                        None => Either::Right(futures::stream::empty()),
+                    };
+                    let stdout_lines = match stdout {
+                        Some(s) => Either::Left(
+                            BufReader::new(s)
+                                .lines()
+                                .map(|line| (log::Level::Info, line)),
+                        ),
+                        None => Either::Right(futures::stream::empty()),
+                    };
+                    let mut lines = futures::stream::select(stderr_lines, stdout_lines);
+                    while let Some((level, Ok(line))) = lines.next().await {
+                        log::log!(level, "kernel: {}", line);
+                        if level == log::Level::Error {
+                            let mut recent_stderr = recent_stderr.borrow_mut();
+                            if recent_stderr.len() == STARTUP_ERROR_LINE_LIMIT {
+                                recent_stderr.pop_front();
+                            }
+                            recent_stderr.push_back(line);
+                        }
+                    }
                 }
-            })
-            .detach();
+            });
 
-            let status = process.status();
+            let status = process.status().boxed();
+            let executor = cx.background_executor().clone();
+
+            let connect = async {
+                let session_id = Uuid::new_v4().to_string();
+
+                let iopub_socket = jupyter_zmq_client::create_client_iopub_connection(
+                    &connection_info,
+                    "",
+                    &session_id,
+                )
+                .await?;
+                let control_socket = jupyter_zmq_client::create_client_control_connection(
+                    &connection_info,
+                    &session_id,
+                )
+                .await?;
+
+                let peer_identity = jupyter_zmq_client::peer_identity_for_session(&session_id)?;
+                let shell_socket =
+                    jupyter_zmq_client::create_client_shell_connection_with_identity(
+                        &connection_info,
+                        &session_id,
+                        peer_identity.clone(),
+                    )
+                    .await?;
+                let stdin_socket =
+                    jupyter_zmq_client::create_client_stdin_connection_with_identity(
+                        &connection_info,
+                        &session_id,
+                        peer_identity,
+                    )
+                    .await?;
+
+                anyhow::Ok(start_kernel_tasks(
+                    session.clone(),
+                    iopub_socket,
+                    shell_socket,
+                    control_socket,
+                    stdin_socket,
+                    cx,
+                ))
+            }
+            .boxed_local();
+
+            // Connecting retries until it times out, so without watching the process a kernel
+            // that has already died would look like one that is slow to start.
+            let ((request_tx, stdin_tx), status) = match future::select(connect, status).await {
+                Either::Left((channels, status)) => (channels?, status),
+                Either::Right((status, _)) => {
+                    let status = status.context("failed to wait for the kernel process")?;
+
+                    // A descendant of the kernel can keep the pipes open after the kernel exits.
+                    if output_task
+                        .with_timeout(OUTPUT_DRAIN_TIMEOUT, &executor)
+                        .await
+                        .is_err()
+                    {
+                        log::warn!("kernel output was still open after the kernel exited");
+                    }
+
+                    let mut message =
+                        format!("kernel process exited before it was ready: {status}");
+                    for line in recent_stderr.borrow().iter() {
+                        message.push('\n');
+                        message.push_str(line);
+                    }
+                    anyhow::bail!(message);
+                }
+            };
+            output_task.detach();
 
             let process_status_task = cx.spawn(async move |cx| {
                 let error_message = match status.await {
@@ -444,9 +495,79 @@ mod test {
     use super::*;
     use std::path::PathBuf;
 
-    use gpui::TestAppContext;
+    use gpui::{AppContext as _, Context, TestAppContext};
     use project::FakeFs;
     use serde_json::json;
+
+    struct TestSession;
+
+    impl KernelSession for TestSession {
+        fn route(&mut self, _: &JupyterMessage, _: &mut Window, _: &mut Context<Self>) {}
+
+        fn kernel_errored(&mut self, _: String, _: &mut Context<Self>) {}
+    }
+
+    #[gpui::test]
+    async fn test_kernel_exiting_before_it_is_ready_reports_its_error(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        async_dispatcher::set_dispatcher(async_dispatcher::thread_dispatcher());
+
+        let argv: &[&str] = if cfg!(windows) {
+            // PowerShell appends the connection file to the command, hence the comment.
+            &[
+                "powershell.exe",
+                "-NoProfile",
+                "-Command",
+                "[Console]::Error.WriteLine('No module named ipykernel_launcher'); exit 3 #",
+                "{connection_file}",
+            ]
+        } else {
+            &[
+                "sh",
+                "-c",
+                "echo 'No module named ipykernel_launcher' >&2; exit 3",
+                "{connection_file}",
+            ]
+        };
+        let kernel_specification = NativeKernelSpecification::Jupyter(LocalKernelSpecification {
+            name: "exiting".to_string(),
+            path: PathBuf::from("exiting"),
+            kernelspec: JupyterKernelspec {
+                argv: argv.iter().map(|argument| argument.to_string()).collect(),
+                display_name: "Exiting".to_string(),
+                language: "python".to_string(),
+                interrupt_mode: None,
+                metadata: None,
+                env: None,
+            },
+        });
+
+        let fs = FakeFs::new(cx.executor());
+        let session = cx.new(|_| TestSession);
+        let cx = cx.add_empty_window();
+        let error = cx
+            .update(|window, cx| {
+                NativeRunningKernel::new(
+                    kernel_specification,
+                    session.entity_id(),
+                    env::temp_dir(),
+                    fs,
+                    session,
+                    window,
+                    cx,
+                )
+            })
+            .await
+            .expect_err("a kernel that exits before it is ready should fail to launch")
+            .to_string();
+
+        assert!(
+            error.contains("exited before it was ready")
+                && error.contains(": 3")
+                && error.contains("No module named ipykernel_launcher"),
+            "the error should explain why the kernel exited, got: {error}"
+        );
+    }
 
     #[cfg(unix)]
     #[gpui::test]
